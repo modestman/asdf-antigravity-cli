@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+
+set -eo pipefail
+
+GH_REPO="google-antigravity/antigravity-cli"
+API_BASE="https://api.github.com/repos/$GH_REPO"
+
+if command -v curl >/dev/null 2>&1; then
+    DOWNLOADER="curl"
+elif command -v wget >/dev/null 2>&1; then
+    DOWNLOADER="wget"
+else
+    echo "Either curl or wget is required but neither is installed" >&2
+    exit 1
+fi
+
+# Опциональный токен GitHub для обхода rate-limit API (60 запросов/час без него).
+GH_TOKEN="${GITHUB_API_TOKEN:-${GITHUB_TOKEN:-}}"
+
+HAS_JQ=false
+if command -v jq >/dev/null 2>&1; then
+    HAS_JQ=true
+fi
+
+fetch() {
+    local url="$1"
+    if [ "$DOWNLOADER" = "curl" ]; then
+        local args=(-fsSL -H "Accept: application/vnd.github+json")
+        [ -n "$GH_TOKEN" ] && args+=(-H "Authorization: Bearer $GH_TOKEN")
+        curl "${args[@]}" "$url"
+    else
+        local args=(-q --header="Accept: application/vnd.github+json")
+        [ -n "$GH_TOKEN" ] && args+=(--header="Authorization: Bearer $GH_TOKEN")
+        wget "${args[@]}" -O - "$url"
+    fi
+}
+
+# extract_names <json> — имена тегов; у каждого объекта тега ровно один ключ "name".
+extract_names() {
+    if [ "$HAS_JQ" = true ]; then
+        jq -r '.[].name'
+    else
+        grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/'
+    fi
+}
+
+versions=""
+page=1
+while :; do
+    resp=$(fetch "$API_BASE/tags?per_page=100&page=$page") || break
+    names=$(echo "$resp" | extract_names)
+    [ -z "$names" ] && break
+    versions="$versions
+$names"
+    count=$(echo "$names" | grep -c .)
+    [ "$count" -lt 100 ] && break
+    page=$((page + 1))
+done
+
+if [ -z "$(echo "$versions" | sed '/^$/d')" ]; then
+    echo "Failed to fetch versions from $GH_REPO" >&2
+    exit 1
+fi
+
+echo "$versions" | sed '/^$/d' | sort -V -u | tr '\n' ' ' | sed 's/ $//'
+echo

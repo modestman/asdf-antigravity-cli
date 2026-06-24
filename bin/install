@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+
+set -eo pipefail
+
+GH_REPO="google-antigravity/antigravity-cli"
+API_BASE="https://api.github.com/repos/$GH_REPO"
+RELEASE_BASE="https://github.com/$GH_REPO/releases/download"
+INSTALL_PATH="$ASDF_INSTALL_PATH"
+VERSION="$ASDF_INSTALL_VERSION"
+# Имя бинарника внутри .tar.gz и имя устанавливаемой команды.
+ARCHIVE_BINARY="antigravity"
+BINARY_NAME="agy"
+
+if [ -z "$VERSION" ] || [ -z "$INSTALL_PATH" ]; then
+    echo "ASDF_INSTALL_VERSION and ASDF_INSTALL_PATH must be set" >&2
+    exit 1
+fi
+
+DOWNLOADER=""
+if command -v curl >/dev/null 2>&1; then
+    DOWNLOADER="curl"
+elif command -v wget >/dev/null 2>&1; then
+    DOWNLOADER="wget"
+else
+    echo "Either curl or wget is required but neither is installed" >&2
+    exit 1
+fi
+
+# Опциональный токен GitHub для обхода rate-limit API (60 запросов/час без него).
+GH_TOKEN="${GITHUB_API_TOKEN:-${GITHUB_TOKEN:-}}"
+
+HAS_JQ=false
+if command -v jq >/dev/null 2>&1; then
+    HAS_JQ=true
+fi
+
+# fetch <url> [output]
+# Без output печатает тело в stdout, с output — пишет в файл.
+fetch() {
+    local url="$1"
+    local output="$2"
+
+    if [ "$DOWNLOADER" = "curl" ]; then
+        local args=(-fsSL -H "Accept: application/vnd.github+json")
+        [ -n "$GH_TOKEN" ] && args+=(-H "Authorization: Bearer $GH_TOKEN")
+        if [ -n "$output" ]; then
+            curl "${args[@]}" -o "$output" "$url"
+        else
+            curl "${args[@]}" "$url"
+        fi
+    else
+        local args=(-q --header="Accept: application/vnd.github+json")
+        [ -n "$GH_TOKEN" ] && args+=(--header="Authorization: Bearer $GH_TOKEN")
+        if [ -n "$output" ]; then
+            wget "${args[@]}" -O "$output" "$url"
+        else
+            wget "${args[@]}" -O - "$url"
+        fi
+    fi
+}
+
+# get_digest_from_release <json> <asset_name>
+# sed/grep-fallback, когда jq недоступен: ищет "name":"<asset>" ... "digest":"sha256:<hash>".
+get_digest_from_release() {
+    local json="$1"
+    local asset="$2"
+
+    json=$(echo "$json" | tr -d '\n\r\t' | sed 's/  */ /g')
+
+    if [[ $json =~ \"name\"[[:space:]]*:[[:space:]]*\"$asset\"[^}]*\"digest\"[[:space:]]*:[[:space:]]*\"sha256:([a-f0-9]{64})\" ]]; then
+        echo "${BASH_REMATCH[1]}"
+        return 0
+    fi
+
+    return 1
+}
+
+case "$(uname -s)" in
+    Darwin) os="mac" ;;
+    Linux) os="linux" ;;
+    *) echo "Unsupported operating system: $(uname -s). Antigravity CLI supports macOS and Linux." >&2; exit 1 ;;
+esac
+
+case "$(uname -m)" in
+    x86_64|amd64) arch="x64" ;;
+    arm64|aarch64) arch="arm64" ;;
+    *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+# Rosetta 2 на macOS: если x64-шелл работает под трансляцией на ARM-Mac,
+# ставим нативный arm64-бинарник.
+if [ "$os" = "mac" ] && [ "$arch" = "x64" ]; then
+    if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = "1" ]; then
+        arch="arm64"
+    fi
+fi
+
+asset="agy_cli_${os}_${arch}.tar.gz"
+download_url="$RELEASE_BASE/$VERSION/$asset"
+
+# Метаданные релиза проверяют существование версии и дают sha256 нужного ассета.
+if ! release_json=$(fetch "$API_BASE/releases/tags/$VERSION") || [ -z "$release_json" ]; then
+    echo "Version $VERSION not found in $GH_REPO releases" >&2
+    exit 1
+fi
+
+if [ "$HAS_JQ" = true ]; then
+    checksum=$(echo "$release_json" | jq -r --arg n "$asset" '.assets[] | select(.name==$n) | .digest // empty' | sed 's/^sha256://')
+else
+    checksum=$(get_digest_from_release "$release_json" "$asset" || true)
+fi
+
+mkdir -p "$INSTALL_PATH/bin"
+
+tmp_archive="$(mktemp)"
+cleanup() {
+    rm -f "$tmp_archive" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+echo "Downloading $download_url"
+if ! fetch "$download_url" "$tmp_archive"; then
+    echo "Download failed: $download_url" >&2
+    exit 1
+fi
+
+if [ -n "$checksum" ] && [[ "$checksum" =~ ^[a-f0-9]{64}$ ]]; then
+    if [ "$os" = "mac" ]; then
+        actual=$(shasum -a 256 "$tmp_archive" | cut -d' ' -f1)
+    else
+        actual=$(sha256sum "$tmp_archive" | cut -d' ' -f1)
+    fi
+    if [ "$actual" != "$checksum" ]; then
+        echo "Checksum verification failed for $asset" >&2
+        exit 1
+    fi
+else
+    echo "Warning: no checksum found for $asset, skipping verification" >&2
+fi
+
+binary_path="$INSTALL_PATH/bin/$BINARY_NAME"
+if ! tar -xzf "$tmp_archive" -C "$INSTALL_PATH/bin" "$ARCHIVE_BINARY"; then
+    echo "Failed to extract $ARCHIVE_BINARY from archive" >&2
+    exit 1
+fi
+mv -f "$INSTALL_PATH/bin/$ARCHIVE_BINARY" "$binary_path"
+chmod +x "$binary_path"
+
+# Снимаем карантин Gatekeeper на macOS, чтобы избежать блокировки "unidentified developer".
+if [ "$os" = "mac" ]; then
+    xattr -d com.apple.quarantine "$binary_path" 2>/dev/null || true
+fi
+
+echo "$BINARY_NAME $VERSION installation was successful!"
